@@ -13,6 +13,7 @@ export interface AiRequestMeta {
 export type FeedbackBlockId =
   | 'skillsAnalysis'
   | 'resumeImprovement'
+  | 'coverLetter'
   | 'developmentPlan'
   | 'interviewEvaluation';
 
@@ -33,6 +34,51 @@ export interface ParsedResumeData {
   experience: string[];
 }
 
+export interface ImprovedResumeContacts {
+  city: string;
+  phone: string;
+  email: string;
+  links: string[];
+  relocationOrRemote: string;
+}
+
+export interface ImprovedResumeSkillGroup {
+  group: string;
+  items: string[];
+}
+
+export interface ImprovedResumeExperienceItem {
+  position: string;
+  company: string;
+  location: string;
+  period: string;
+  bullets: string[];
+}
+
+export interface ImprovedResumeEducationItem {
+  institution: string;
+  degree: string;
+  years: string;
+  details: string;
+}
+
+export interface ImprovedResumeLanguageItem {
+  language: string;
+  level: string;
+}
+
+export interface ImprovedResume {
+  fullName: string;
+  desiredPosition: string;
+  contacts: ImprovedResumeContacts;
+  summary: string;
+  skills: ImprovedResumeSkillGroup[];
+  experience: ImprovedResumeExperienceItem[];
+  education: ImprovedResumeEducationItem[];
+  languages: ImprovedResumeLanguageItem[];
+  additional: string[];
+}
+
 export interface ResumeAnalysis {
   matchScore: number;
   summary: string;
@@ -40,7 +86,8 @@ export interface ResumeAnalysis {
   matchingSkills: SkillComparisonItem[];
   missingSkills: SkillComparisonItem[];
   recommendations: ResumeSectionRecommendation[];
-  improvedResumeText: string;
+  improvedResume: ImprovedResume;
+  hasUnresolvedContactPlaceholders?: boolean;
   _meta?: AiRequestMeta;
 }
 
@@ -117,5 +164,15 @@ export interface DevelopmentPlan {
   skills: DevelopmentSkillPlan[];
   weeks: DevelopmentWeek[];
   resumeUpdatePreview: ResumeUpdatePreview;
+  _meta?: AiRequestMeta;
+}
+
+export type CoverLetterStyle = 'business' | 'student' | 'hh_short';
+
+export interface CoverLetterResult {
+  style: CoverLetterStyle;
+  subject: string;
+  keyPoints: string[];
+  body: string;
   _meta?: AiRequestMeta;
 }

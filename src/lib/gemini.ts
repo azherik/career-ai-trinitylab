@@ -1,7 +1,10 @@
 import type {
   AiRequestMeta,
   AnswerEvaluation,
+  CoverLetterResult,
+  CoverLetterStyle,
   DevelopmentPlan,
+  ImprovedResume,
   InterviewAnswerRecord,
   InterviewQuestion,
   InterviewSummary,
@@ -120,4 +123,25 @@ export async function summarizeInterviewSession(
   vacancyText: string
 ): Promise<InterviewSummary> {
   return postJson<InterviewSummary>('/api/interview/summary', { records, vacancyText });
+}
+
+export async function generateCoverLetter(params: {
+  style: CoverLetterStyle;
+  analysis: ResumeAnalysis;
+  improvedResume: ImprovedResume;
+  vacancyText: string;
+  resumeText: string;
+}): Promise<CoverLetterResult> {
+  return postJson<CoverLetterResult>('/api/cover-letter', {
+    style: params.style,
+    analysis: {
+      matchScore: params.analysis.matchScore,
+      summary: params.analysis.summary,
+      matchingSkills: params.analysis.matchingSkills,
+      missingSkills: params.analysis.missingSkills,
+    },
+    improvedResume: params.improvedResume,
+    vacancyText: params.vacancyText,
+    resumeText: params.resumeText,
+  });
 }

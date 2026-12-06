@@ -2,10 +2,11 @@ import {
   AlertCircle,
   Camera,
   CheckCircle2,
+  ChevronDown,
   FileText,
   ImagePlus,
   Loader2,
-  Sparkles,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -17,6 +18,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
 } from 'react';
+import { DEMO_PRESETS } from '../lib/demoData';
 import { extractTextFromResumeFile } from '../lib/fileParser';
 import {
   extractVacancyFromImages,
@@ -34,6 +36,9 @@ interface StepOneInputProps {
   onAnalyze: () => void;
   isAnalyzing: boolean;
   analysisError: string | null;
+  hasAnalysis?: boolean;
+  onClearAll?: () => void;
+  onApplyDemo?: (resume: string, vacancy: string) => void;
   onAiMeta?: (meta: AiRequestMeta) => void;
 }
 
@@ -45,51 +50,6 @@ interface UploadedVacancyImage {
   previewUrl: string;
 }
 
-const SAMPLE_RESUME = `Алексей Смирнов
-Москва · Студент 4 курса, Прикладная информатика (НИУ ВШЭ, выпуск 2026)
-GitHub: github.com/alexey-smirnov-dev · Telegram: @asmirnov_dev
-
-Цель: Junior Frontend-разработчик / стажёр
-
-Образование:
-НИУ ВШЭ, Факультет компьютерных наук — Бакалавриат «Прикладная информатика», 2022–2026.
-
-Навыки:
-JavaScript (ES6+), TypeScript, React, HTML5, CSS3, Tailwind CSS, Git, REST API, Figma, базовый SQL.
-
-Учебные и pet-проекты:
-1. Трекер учебных дедлайнов «StudyFlow» (командный проект, 3 месяца)
-— Разработал интерфейс на React и TypeScript, настроил фильтрацию задач по дисциплинам и статусам.
-— Подключил REST API и сохранение состояния в localStorage.
-
-2. Лендинг и каталог для локальной кофейни (учебная практика)
-— Сверстал адаптивный интерфейс на HTML/CSS и Tailwind, оптимизировал загрузку изображений.
-
-Опыт работы:
-Волонтёр технической поддержки студенческого хакатона (осень 2025): помогал участникам с настройкой окружения и Git.`;
-
-const SAMPLE_VACANCY = `Junior Frontend-разработчик (React / TypeScript)
-
-О компании:
-Развиваем образовательную платформу для онлайн-курсов и корпоративного обучения.
-
-Задачи:
-— Разработка новых пользовательских интерфейсов на React 18+ и TypeScript;
-— Интеграция с backend через REST API и обработка ошибок / состояний загрузки;
-— Адаптивная вёрстка по макетам из Figma с использованием Tailwind CSS;
-— Написание модульных тестов (Vitest / React Testing Library) и участие в code review;
-— Оптимизация производительности клиентских приложений.
-
-Требования:
-— Уверенное знание JavaScript (ES6+), TypeScript и React (хуки, управление состоянием);
-— Опыт работы с Git и командной разработки;
-— Понимание принципов адаптивной вёрстки и доступности (a11y);
-— Будет плюсом: опыт с Next.js, базовые знания Docker или CI/CD, написание unit-тестов.
-
-Условия:
-— Гибрид или удалёнка, гибкий график от 30 часов в неделю (можно совмещать с учёбой);
-— Менторство от Senior-разработчика и понятный план роста до Middle.`;
-
 export function StepOneInput({
   resumeText,
   vacancyText,
@@ -98,12 +58,16 @@ export function StepOneInput({
   onAnalyze,
   isAnalyzing,
   analysisError,
+  hasAnalysis = false,
+  onClearAll,
+  onApplyDemo,
   onAiMeta,
 }: StepOneInputProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const vacancyFileInputRef = useRef<HTMLInputElement | null>(null);
   const vacancyCameraInputRef = useRef<HTMLInputElement | null>(null);
 
+  const [selectedDemoId, setSelectedDemoId] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [isParsingFile, setIsParsingFile] = useState(false);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
@@ -135,8 +99,20 @@ export function StepOneInput({
   const canAnalyze =
     Boolean(resumeText.trim() && vacancyText.trim()) && !isAnalyzing && !isParsingFile;
 
+  const hasAnyInput = Boolean(
+    resumeText.trim() ||
+      vacancyText.trim() ||
+      vacancyImages.length > 0 ||
+      uploadedFileName ||
+      fileError ||
+      vacancyImportError ||
+      selectedDemoId ||
+      hasAnalysis
+  );
+
   const processFile = async (file: File) => {
     setFileError(null);
+    setSelectedDemoId('');
     setIsParsingFile(true);
     try {
       const extracted = await extractTextFromResumeFile(file);
@@ -267,6 +243,7 @@ export function StepOneInput({
     try {
       const result = await extractVacancyFromImages(vacancyImages.map((item) => item.file));
       onVacancyChange(result.text);
+      setSelectedDemoId('');
       setAutoRecognizedInfo({ jobTitle: result.jobTitle });
       if (result._meta && onAiMeta) {
         onAiMeta(result._meta);
@@ -284,6 +261,7 @@ export function StepOneInput({
   };
 
   const handleClearVacancy = () => {
+    setSelectedDemoId('');
     onVacancyChange('');
     setAutoRecognizedInfo(null);
     setVacancyImportError(null);
@@ -295,19 +273,60 @@ export function StepOneInput({
     });
   };
 
-  const handleFillSample = () => {
+  const handleSelectDemo = (presetId: string) => {
+    if (!presetId) {
+      setSelectedDemoId('');
+      return;
+    }
+    const preset = DEMO_PRESETS.find((item) => item.id === presetId);
+    if (!preset) return;
+
+    setSelectedDemoId(preset.id);
     setFileError(null);
     setUploadedFileName(null);
     setAutoRecognizedInfo(null);
     setVacancyImportError(null);
+    setVacancyImages((prev) => {
+      for (const item of prev) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+      return [];
+    });
     setVacancyTab('text');
-    onResumeChange(SAMPLE_RESUME);
-    onVacancyChange(SAMPLE_VACANCY);
+
+    if (onApplyDemo) {
+      onApplyDemo(preset.resume, preset.vacancy);
+    } else {
+      onResumeChange(preset.resume);
+      onVacancyChange(preset.vacancy);
+    }
+  };
+
+  const handleClearAll = () => {
+    setSelectedDemoId('');
+    setFileError(null);
+    setUploadedFileName(null);
+    setAutoRecognizedInfo(null);
+    setVacancyImportError(null);
+    setVacancyImages((prev) => {
+      for (const item of prev) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+      return [];
+    });
+    setVacancyTab('text');
+
+    if (onClearAll) {
+      onClearAll();
+    } else {
+      onResumeChange('');
+      onVacancyChange('');
+    }
   };
 
   return (
     <section id="step-1" className="scroll-mt-20">
-      <div className="mb-6 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+      <div className="mb-6 flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
         <div>
           <p className="text-xs font-semibold tracking-wide text-indigo-600">
             Шаг 1 из 3
@@ -320,15 +339,42 @@ export function StepOneInput({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleFillSample}
-          disabled={isAnalyzing}
-          className="inline-flex items-center gap-1.5 self-start rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:border-indigo-200 hover:bg-indigo-50/60 hover:text-indigo-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Заполнить пример</span>
-        </button>
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center lg:shrink-0">
+          <div className="relative flex-1 sm:flex-initial">
+            <label htmlFor="demo-preset-select" className="sr-only">
+              Заполнить демо-данными
+            </label>
+            <select
+              id="demo-preset-select"
+              value={selectedDemoId}
+              onChange={(e) => handleSelectDemo(e.target.value)}
+              disabled={isAnalyzing}
+              aria-label="Заполнить демо-данными"
+              className="min-h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white py-2 pl-3 pr-9 text-xs font-semibold text-slate-700 hover:border-indigo-200 hover:bg-indigo-50/40 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/15 disabled:cursor-not-allowed disabled:opacity-50 transition-colors cursor-pointer sm:w-auto sm:min-w-[250px]"
+            >
+              <option value="">Заполнить демо-данными</option>
+              {DEMO_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500"
+              aria-hidden="true"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={handleClearAll}
+            disabled={isAnalyzing || !hasAnyInput}
+            className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:border-red-200 hover:bg-red-50/60 hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Очистить всё</span>
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-2">
@@ -340,6 +386,7 @@ export function StepOneInput({
               <button
                 type="button"
                 onClick={() => {
+                  setSelectedDemoId('');
                   onResumeChange('');
                   setUploadedFileName(null);
                   setFileError(null);
@@ -436,7 +483,10 @@ export function StepOneInput({
           <textarea
             id="resume-textarea"
             value={resumeText}
-            onChange={(e) => onResumeChange(e.target.value)}
+            onChange={(e) => {
+              setSelectedDemoId('');
+              onResumeChange(e.target.value);
+            }}
             placeholder="Или вставьте текст вашего резюме сюда: образование, навыки, учебные проекты, стажировки..."
             rows={10}
             className="w-full flex-1 resize-y rounded-lg border border-slate-200 bg-white px-3.5 py-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/15"
@@ -527,7 +577,10 @@ export function StepOneInput({
               <textarea
                 id="vacancy-textarea"
                 value={vacancyText}
-                onChange={(e) => onVacancyChange(e.target.value)}
+                onChange={(e) => {
+                  setSelectedDemoId('');
+                  onVacancyChange(e.target.value);
+                }}
                 placeholder="Вставьте полное описание вакансии: название позиции, задачи, обязательные и желательные требования..."
                 rows={13}
                 className="w-full flex-1 resize-y rounded-lg border border-slate-200 bg-white px-3.5 py-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/15"

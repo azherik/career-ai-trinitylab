@@ -24,6 +24,7 @@ function createEmptyFeedbackData(): StoredFeedbackData {
     counts: {
       skillsAnalysis: { helpful: 0, inaccurate: 0 },
       resumeImprovement: { helpful: 0, inaccurate: 0 },
+      coverLetter: { helpful: 0, inaccurate: 0 },
       developmentPlan: { helpful: 0, inaccurate: 0 },
       interviewEvaluation: { helpful: 0, inaccurate: 0 },
     },

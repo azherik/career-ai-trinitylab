@@ -4,11 +4,21 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { KNOWLEDGE_BASE } from './src/lib/knowledgeBase.ts';
+import {
+  redactResumePiiWithMap,
+  restoreAndCleanAnalysis,
+  restorePiiInString,
+  type CapturedPii,
+} from './src/lib/privacy.ts';
+import { formatImprovedResumeAsText, normalizeImprovedResume } from './src/lib/resumeFormat.ts';
 import type {
   AiRequestMeta,
   AiTokenUsage,
   AnswerEvaluation,
+  CoverLetterResult,
+  CoverLetterStyle,
   DevelopmentPlan,
+  ImprovedResume,
   InterviewAnswerRecord,
   InterviewQuestion,
   InterviewSummary,
@@ -28,8 +38,17 @@ const GLOBAL_SYSTEM_RULES = `ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ПОВЕД�
 6. Если текст в поле «резюме» или «вакансия» явно не похож на резюме или описание вакансии (бессмысленный набор символов, посторонний текст, бытовой вопрос и т.п.), вежливо откажи в анализе и попроси указать реальное резюме или вакансию.
 7. Возвращай ответ строго в формате валидного JSON по заданной схеме.`;
 
-function buildSystemInstruction(roleInstruction: string): string {
-  return `${roleInstruction}\n\n${GLOBAL_SYSTEM_RULES}\n\n${KNOWLEDGE_BASE}`;
+function buildSystemInstruction(
+  roleInstruction: string,
+  options?: { matchVacancyLanguage?: boolean }
+): string {
+  const rules = options?.matchVacancyLanguage
+    ? GLOBAL_SYSTEM_RULES.replace(
+        '1. Отвечай строго на русском языке.',
+        '1. Пиши тему отклика и текст сопроводительного письма на языке вакансии (по умолчанию на русском языке), а пояснительные акценты для пользователя — на русском языке.'
+      )
+    : GLOBAL_SYSTEM_RULES;
+  return `${roleInstruction}\n\n${rules}\n\n${KNOWLEDGE_BASE}`;
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -138,39 +157,6 @@ function extractErrorDetails(error: unknown): { status: number; message: string 
   return { status, message };
 }
 
-function redactResumePii(text: string): string {
-  // 1. Замена email-адресов
-  let sanitized = text.replace(
-    /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
-    '[EMAIL]'
-  );
-
-  // 2. Замена URL-ссылок и ссылок на соцсети / профили
-  sanitized = sanitized.replace(
-    /(?:https?:\/\/|www\.)[^\s,;)>\]"']+/gi,
-    '[ССЫЛКА]'
-  );
-  sanitized = sanitized.replace(
-    /(?:t\.me|telegram\.me|telegram\.dog|vk\.com|linkedin\.com|instagram\.com|facebook\.com|fb\.com|ok\.ru|twitter\.com|x\.com|tiktok\.com|threads\.net|wa\.me|youtube\.com|youtu\.be|github\.com|gitlab\.com|behance\.net|dribbble\.com|hh\.ru|hh\.kz)\/[^\s,;)>\]"']+/gi,
-    '[ССЫЛКА]'
-  );
-  // Хэндлы мессенджеров/соцсетей вида @username
-  sanitized = sanitized.replace(
-    /(^|[\s:(,])@[a-zA-Z0-9_]{3,}(?=$|[\s.,;!?)\]])/g,
-    '$1[ССЫЛКА]'
-  );
-
-  // 3. Замена телефонных номеров (10–15 цифр, без ложных срабатываний на годы и суммы)
-  sanitized = sanitized.replace(
-    /(?:\+\d{1,3}[\s().-]*|(?<!\d)8[\s().-]*)(?:\(?\d{3,4}\)?[\s().-]*){1,2}\d{2,4}[\s().-]*\d{2}[\s().-]*\d{2,4}|\(\d{3,4}\)[\s().-]*\d{3}[\s().-]*\d{2}[\s().-]*\d{2}/g,
-    (match) => {
-      const digitsCount = match.replace(/\D/g, '').length;
-      return digitsCount >= 10 && digitsCount <= 15 ? '[ТЕЛЕФОН]' : match;
-    }
-  );
-
-  return sanitized;
-}
 
 function mapGeminiError(error: unknown): ServerApiError {
   if (error instanceof ServerApiError) {
@@ -349,6 +335,8 @@ app.post('/api/analyze', async (req, res) => {
       'Ты — опытный HR-рекрутер и карьерный консультант, работающий с соискателями любых специальностей на рынке труда Казахстана (стандарты hh.kz). Помогаешь студентам, выпускникам, начинающим специалистам и людям, меняющим профессию.'
     );
 
+    const { sanitizedText: redactedResume, pii } = redactResumePiiWithMap(resumeText);
+
     const prompt = `Сначала проверь входные данные. Если текст в поле «Резюме» или «Вакансия» явно не похож на резюме или описание вакансии (бессмысленный набор букв, случайный текст, запрос не по теме поиска работы), установи isValidInput = false и напиши вежливый отказ в rejectionReason с просьбой вставить настоящее резюме и/или вакансию.
 
 Если входные данные корректны (isValidInput = true, rejectionReason = ""), выполни полный анализ резюме и вакансии по правилам встроенной базы знаний:
@@ -364,11 +352,21 @@ app.post('/api/analyze', async (req, res) => {
 6. matchingSkills: 3–6 пунктов «Что уже подходит» (skill: навык/инструмент/требование из вакансии, explanation: краткое пояснение, как это подтверждено в резюме, включая синонимы).
 7. missingSkills: 3–6 пунктов «Чего не хватает» (skill: отсутствующее ключевое слово, программа или требование строго из текста вакансии, explanation: почему это важно для ATS/рекрутера и как новичку закрыть пробел).
 8. recommendations: 3–5 конкретных рекомендаций по улучшению разделов резюме с учётом чек-листа hh.kz (структура, совпадение должности, город/переезд/удалёнка, языки: казахский/русский/английский, ссылки/портфолио, формула «Действие + Цифра/Результат» с подсказкой метрик без выдумывания фактов).
-9. improvedResumeText: готовый, структурированный, улучшенный текст резюме кандидата по стандартам hh.kz на русском языке, адаптированный под эту вакансию (строго без выдумывания несуществующего опыта или цифр — там, где не хватает метрик, можно оставить аккуратную подсказку в квадратных скобках, например [уточнить показатель]).
+9. improvedResume: структурированное улучшенное резюме кандидата по стандартам hh.kz на русском языке, адаптированное под эту вакансию:
+   - fullName: имя/ФИО кандидата из резюме (если не указано — пустая строка "").
+   - desiredPosition: желаемая должность (делай её совпадающей с названием вакансии, если кандидат действительно подходит по базовому профилю; иначе — реалистичная целевая должность на уровне кандидата без завышения опыта).
+   - contacts: { city, phone, email, links, relocationOrRemote }. Если в резюме присутствуют метки [EMAIL], [ТЕЛЕФОН], [ССЫЛКА], переноси их строго в соответствующие поля (email, phone, links). Не придумывай контакты, которых нет в резюме — оставляй "" или [].
+   - summary: сильное резюме профиля (2–4 предложения) с акцентом на релевантные навыки, образование и мотивацию, без выдумывания фактов.
+   - skills: массив групп { group, items } (например: "Ключевые навыки", "Инструменты и программы", "Аналитика"). Не создавай пустых групп.
+   - experience: массив { position, company, location, period, bullets }. Включай только реальный опыт работы, стажировки или производственную практику из резюме. Каждый пункт bullets ОБЯЗАТЕЛЬНО начинается с глагола (например: «Разработал…», «Провёл…», «Организовал…») и по возможности содержит результат, но строго без выдумывания фактов и цифр. Если у кандидата (например, студента) нет опыта работы и стажировок, верни пустой массив [] и сделай акцент на summary, education, skills и additional (учебные проекты, практика, достижения).
+   - education: массив { institution, degree, years, details }.
+   - languages: массив { language, level } (только языки, указанные в резюме, иначе []).
+   - additional: массив строк (учебные и pet-проекты, сертификаты, награды, конкурсы, волонтёрство; если нет данных — []).
+   Не включай пустые разделы и фиктивные заглушки внутри improvedResume.
 
 РЕЗЮМЕ КАНДИДАТА:
 """
-${redactResumePii(resumeText)}
+${redactedResume}
 """
 
 ОПИСАНИЕ ВАКАНСИИ:
@@ -426,7 +424,86 @@ ${vacancyText}
             required: ['section', 'issue', 'fix'],
           },
         },
-        improvedResumeText: { type: Type.STRING },
+        improvedResume: {
+          type: Type.OBJECT,
+          properties: {
+            fullName: { type: Type.STRING },
+            desiredPosition: { type: Type.STRING },
+            contacts: {
+              type: Type.OBJECT,
+              properties: {
+                city: { type: Type.STRING },
+                phone: { type: Type.STRING },
+                email: { type: Type.STRING },
+                links: { type: Type.ARRAY, items: { type: Type.STRING } },
+                relocationOrRemote: { type: Type.STRING },
+              },
+              required: ['city', 'phone', 'email', 'links', 'relocationOrRemote'],
+            },
+            summary: { type: Type.STRING },
+            skills: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  group: { type: Type.STRING },
+                  items: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['group', 'items'],
+              },
+            },
+            experience: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  position: { type: Type.STRING },
+                  company: { type: Type.STRING },
+                  location: { type: Type.STRING },
+                  period: { type: Type.STRING },
+                  bullets: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['position', 'company', 'location', 'period', 'bullets'],
+              },
+            },
+            education: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  institution: { type: Type.STRING },
+                  degree: { type: Type.STRING },
+                  years: { type: Type.STRING },
+                  details: { type: Type.STRING },
+                },
+                required: ['institution', 'degree', 'years', 'details'],
+              },
+            },
+            languages: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  language: { type: Type.STRING },
+                  level: { type: Type.STRING },
+                },
+                required: ['language', 'level'],
+              },
+            },
+            additional: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: [
+            'fullName',
+            'desiredPosition',
+            'contacts',
+            'summary',
+            'skills',
+            'experience',
+            'education',
+            'languages',
+            'additional',
+          ],
+        },
       },
       required: [
         'isValidInput',
@@ -437,7 +514,7 @@ ${vacancyText}
         'matchingSkills',
         'missingSkills',
         'recommendations',
-        'improvedResumeText',
+        'improvedResume',
       ],
     };
 
@@ -479,11 +556,12 @@ ${vacancyText}
       matchingSkills: Array.isArray(raw.matchingSkills) ? raw.matchingSkills : [],
       missingSkills: Array.isArray(raw.missingSkills) ? raw.missingSkills : [],
       recommendations: Array.isArray(raw.recommendations) ? raw.recommendations : [],
-      improvedResumeText: (raw.improvedResumeText ?? '').trim(),
+      improvedResume: normalizeImprovedResume(raw.improvedResume),
       _meta: meta,
     };
 
-    res.json(normalized);
+    const restored = restoreAndCleanAnalysis(normalized, pii);
+    res.json(restored);
   } catch (error) {
     const mapped = mapGeminiError(error);
     res.status(mapped.statusCode).json({ error: mapped.message });
@@ -518,6 +596,8 @@ app.post('/api/interview/questions', async (req, res) => {
       ? analysis.matchingSkills.map((item) => item.skill).join(', ')
       : '';
 
+    const { sanitizedText: redactedResume, pii } = redactResumePiiWithMap(resumeText);
+
     const prompt = `Сгенерируй ровно 5 вопросов для тренировочного собеседования именно под эту вакансию и пробелы кандидата, строго соблюдая раздел 7 базы знаний:
 - 2–3 профессиональных или кейсовых вопроса (по требованиям конкретной вакансии и пробелам кандидата);
 - 2–3 поведенческих вопроса, на которые удобно отвечать по методу STAR (Ситуация — Задача — Действие — Результат) на основе опыта, практики, учёбы, проектов или прошлых ролей кандидата.
@@ -527,7 +607,7 @@ app.post('/api/interview/questions', async (req, res) => {
 
 РЕЗЮМЕ:
 """
-${redactResumePii(resumeText)}
+${redactedResume}
 """
 
 ВАКАНСИЯ:
@@ -577,10 +657,15 @@ ${vacancyText}
     res.json({
       questions: questions.map((q, index) => ({
         id: index + 1,
-        question:
+        question: restorePiiInString(
           q.question?.trim() ||
-          'Расскажите о задаче или проекте из вашего опыта, которыми вы больше всего гордитесь.',
-        focus: q.focus?.trim() || 'Соответствие требованиям вакансии',
+            'Расскажите о задаче или проекте из вашего опыта, которыми вы больше всего гордитесь.',
+          pii
+        ).value,
+        focus: restorePiiInString(
+          q.focus?.trim() || 'Соответствие требованиям вакансии',
+          pii
+        ).value,
       })),
       _meta: meta,
     });
@@ -616,6 +701,8 @@ app.post('/api/interview/evaluate', async (req, res) => {
       'Ты — доброжелательный и объективный карьерный коуч и интервьюер для кандидатов любых специальностей. Оценивай ответ строго по критериям STAR и шкале из базы знаний.'
     );
 
+    const { sanitizedText: redactedResume, pii } = redactResumePiiWithMap(resumeText);
+
     const prompt = `Оцени ответ кандидата на вопрос собеседования по методу STAR, опираясь на раздел 7 базы знаний.
 
 ВОПРОС ИНТЕРВЬЮЕРА:
@@ -634,7 +721,7 @@ ${vacancyText.slice(0, 1500)}
 
 КОНТЕКСТ РЕЗЮМЕ КАНДИДАТА:
 """
-${redactResumePii(resumeText).slice(0, 1500)}
+${redactedResume.slice(0, 1500)}
 """
 
 Верни JSON со следующими полями:
@@ -688,28 +775,42 @@ ${redactResumePii(resumeText).slice(0, 1500)}
       star: {
         situation: {
           present: Boolean(raw.star?.situation?.present),
-          comment: raw.star?.situation?.comment?.trim() || 'Контекст ситуации не раскрыт.',
+          comment: restorePiiInString(
+            raw.star?.situation?.comment?.trim() || 'Контекст ситуации не раскрыт.',
+            pii
+          ).value,
         },
         task: {
           present: Boolean(raw.star?.task?.present),
-          comment: raw.star?.task?.comment?.trim() || 'Поставленная задача не обозначена.',
+          comment: restorePiiInString(
+            raw.star?.task?.comment?.trim() || 'Поставленная задача не обозначена.',
+            pii
+          ).value,
         },
         action: {
           present: Boolean(raw.star?.action?.present),
-          comment: raw.star?.action?.comment?.trim() || 'Личные действия не описаны.',
+          comment: restorePiiInString(
+            raw.star?.action?.comment?.trim() || 'Личные действия не описаны.',
+            pii
+          ).value,
         },
         result: {
           present: Boolean(raw.star?.result?.present),
-          comment: raw.star?.result?.comment?.trim() || 'Итоговый результат не приведён.',
+          comment: restorePiiInString(
+            raw.star?.result?.comment?.trim() || 'Итоговый результат не приведён.',
+            pii
+          ).value,
         },
       },
       improvements:
         Array.isArray(raw.improvements) && raw.improvements.length > 0
-          ? raw.improvements
+          ? raw.improvements.map((tip) => restorePiiInString(tip, pii).value).filter(Boolean)
           : ['Добавьте больше конкретики о ваших личных действиях и измеримом результате.'],
-      strongExample:
+      strongExample: restorePiiInString(
         raw.strongExample?.trim() ||
-        'Опишите конкретную ситуацию из вашего резюме, задачу, предпринятые шаги и достигнутый результат.',
+          'Опишите конкретную ситуацию из вашего резюме, задачу, предпринятые шаги и достигнутый результат.',
+        pii
+      ).value,
       _meta: meta,
     };
 
@@ -832,6 +933,8 @@ app.post('/api/development-plan', async (req, res) => {
             .join('\n')
         : 'Явных критических пробелов не выявлено — сфокусируйся на углублении ключевых требований вакансии.';
 
+    const { sanitizedText: redactedResume, pii } = redactResumePiiWithMap(resumeText);
+
     const prompt = `Составь практический «План развития на 4 недели» на основе списка недостающих навыков из анализа (максимум 5 навыков, в порядке приоритета для данной вакансии).
 
 СПИСОК НЕДОСТАЮЩИХ НАВЫКОВ ИЗ АНАЛИЗА:
@@ -839,7 +942,7 @@ ${gapsFormatted}
 
 РЕЗЮМЕ КАНДИДАТА:
 """
-${redactResumePii(resumeText).slice(0, 2000)}
+${redactedResume.slice(0, 2000)}
 """
 
 ВАКАНСИЯ:
@@ -976,11 +1079,15 @@ ${vacancyText.slice(0, 2000)}
       skills: normalizedSkills,
       weeks: normalizedWeeks,
       resumeUpdatePreview: {
-        summary:
+        summary: restorePiiInString(
           raw.resumeUpdatePreview?.summary?.trim() ||
-          'После выполнения плана вы закроете ключевые пробелы и сможете подтвердить новые навыки учебными работами.',
+            'После выполнения плана вы закроете ключевые пробелы и сможете подтвердить новые навыки учебными работами.',
+          pii
+        ).value,
         updatedBullets: Array.isArray(raw.resumeUpdatePreview?.updatedBullets)
           ? raw.resumeUpdatePreview.updatedBullets
+              .map((b) => restorePiiInString(b, pii).value)
+              .filter(Boolean)
           : [],
         addedKeywords: Array.isArray(raw.resumeUpdatePreview?.addedKeywords)
           ? raw.resumeUpdatePreview.addedKeywords
@@ -990,6 +1097,270 @@ ${vacancyText.slice(0, 2000)}
     };
 
     res.json(plan);
+  } catch (error) {
+    const mapped = mapGeminiError(error);
+    res.status(mapped.statusCode).json({ error: mapped.message });
+  }
+});
+
+const COVER_LETTER_STYLES = new Set<CoverLetterStyle>(['business', 'student', 'hh_short']);
+
+function mergeUniquePii(target: CapturedPii, source: CapturedPii) {
+  for (const email of source.emails) {
+    const v = email.trim();
+    if (v && !target.emails.includes(v)) target.emails.push(v);
+  }
+  for (const phone of source.phones) {
+    const v = phone.trim();
+    if (v && !target.phones.includes(v)) target.phones.push(v);
+  }
+  for (const link of source.links) {
+    const v = link.trim();
+    if (v && !target.links.includes(v)) target.links.push(v);
+  }
+}
+
+app.post('/api/cover-letter', async (req, res) => {
+  try {
+    const body = req.body as {
+      style?: unknown;
+      vacancyText?: unknown;
+      resumeText?: unknown;
+      improvedResume?: unknown;
+      analysis?: {
+        matchScore?: unknown;
+        summary?: unknown;
+        matchingSkills?: SkillComparisonItem[];
+        missingSkills?: SkillComparisonItem[];
+      };
+    };
+
+    const style =
+      typeof body?.style === 'string' && COVER_LETTER_STYLES.has(body.style as CoverLetterStyle)
+        ? (body.style as CoverLetterStyle)
+        : null;
+    const vacancyText = typeof body?.vacancyText === 'string' ? body.vacancyText.trim() : '';
+    const rawResumeText = typeof body?.resumeText === 'string' ? body.resumeText.trim() : '';
+
+    if (!style) {
+      res.status(400).json({ error: 'Выберите корректный стиль сопроводительного письма.' });
+      return;
+    }
+
+    if (!vacancyText) {
+      res.status(400).json({ error: 'Отсутствует текст вакансии для составления письма.' });
+      return;
+    }
+
+    const improvedResume = normalizeImprovedResume(body?.improvedResume);
+    const hasResumeStruct = Boolean(
+      improvedResume.fullName ||
+        improvedResume.desiredPosition ||
+        improvedResume.summary ||
+        improvedResume.skills.length > 0 ||
+        improvedResume.experience.length > 0 ||
+        improvedResume.education.length > 0
+    );
+
+    if (!hasResumeStruct && !rawResumeText) {
+      res.status(400).json({ error: 'Отсутствуют данные резюме для составления письма.' });
+      return;
+    }
+
+    const pii: CapturedPii = { emails: [], phones: [], links: [] };
+    if (improvedResume.contacts.email.trim()) {
+      pii.emails.push(improvedResume.contacts.email.trim());
+    }
+    if (improvedResume.contacts.phone.trim()) {
+      pii.phones.push(improvedResume.contacts.phone.trim());
+    }
+    for (const link of improvedResume.contacts.links) {
+      const cleaned = link.trim();
+      if (cleaned && !pii.links.includes(cleaned)) {
+        pii.links.push(cleaned);
+      }
+    }
+
+    const redactedStruct: ImprovedResume = {
+      ...improvedResume,
+      contacts: {
+        ...improvedResume.contacts,
+        email: improvedResume.contacts.email.trim() ? '[EMAIL]' : '',
+        phone: improvedResume.contacts.phone.trim() ? '[ТЕЛЕФОН]' : '',
+        links: improvedResume.contacts.links
+          .map((l) => (l.trim() ? '[ССЫЛКА]' : ''))
+          .filter(Boolean),
+      },
+    };
+
+    const structText = formatImprovedResumeAsText(redactedStruct);
+    const { sanitizedText: sanitizedStructText, pii: structPii } =
+      redactResumePiiWithMap(structText);
+    mergeUniquePii(pii, structPii);
+
+    const { sanitizedText: sanitizedFallbackResume, pii: rawPii } =
+      redactResumePiiWithMap(rawResumeText);
+    mergeUniquePii(pii, rawPii);
+
+    const matchingSkills = Array.isArray(body?.analysis?.matchingSkills)
+      ? body.analysis.matchingSkills
+          .slice(0, 10)
+          .map((s) => `${s.skill}: ${redactResumePiiWithMap(s.explanation || '').sanitizedText}`)
+      : [];
+
+    const missingSkills = Array.isArray(body?.analysis?.missingSkills)
+      ? body.analysis.missingSkills
+          .slice(0, 8)
+          .map((s) => `${s.skill}: ${redactResumePiiWithMap(s.explanation || '').sanitizedText}`)
+      : [];
+
+    const matchScore =
+      typeof body?.analysis?.matchScore === 'number'
+        ? clamp(body.analysis.matchScore, 0, 100)
+        : null;
+    const analysisSummary =
+      typeof body?.analysis?.summary === 'string'
+        ? redactResumePiiWithMap(body.analysis.summary.trim()).sanitizedText
+        : '';
+
+    const availableContactTokens: string[] = [];
+    if (pii.emails.length > 0) availableContactTokens.push('[EMAIL]');
+    if (pii.phones.length > 0) availableContactTokens.push('[ТЕЛЕФОН]');
+    for (let i = 0; i < Math.min(pii.links.length, 2); i += 1) {
+      availableContactTokens.push('[ССЫЛКА]');
+    }
+
+    const contactsInstruction =
+      availableContactTokens.length > 0
+        ? `В подписи письма укажи имя кандидата${improvedResume.fullName ? ` (${improvedResume.fullName})` : ''} и только эти метки контактов в таком же виде: ${availableContactTokens.join(', ')}. Ничего не изменяй внутри квадратных скобок.`
+        : `В подписи письма укажи только имя кандидата${improvedResume.fullName ? ` (${improvedResume.fullName})` : ''}. Не добавляй и не выдумывай метки [EMAIL], [ТЕЛЕФОН], [ССЫЛКА], если контактов нет.`;
+
+    let styleInstruction = '';
+    if (style === 'business') {
+      styleInstruction = `ВЫБРАННЫЙ СТИЛЬ: «Деловой».
+- Объём текста письма (body): строго 180–250 слов.
+- Обязательная структура:
+  1) Приветствие (если компания указана в вакансии — упомяни её; если компания НЕ указана, начни ровно с «Здравствуйте!» без выдумывания названия компании).
+  2) Короткое обозначение интереса к конкретной должности из вакансии.
+  3) 2–3 самых сильных совпадения с требованиями вакансии с опорой на конкретные факты, проекты и результаты из резюме.
+  4) Как именно кандидат сможет решать практические задачи этой вакансии уже с первых недель.
+  5) Готовность к собеседованию / тестовому заданию и аккуратная подпись.
+- Уважительный, собранный, деловой тон.
+- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ штампы и пустые клише вроде «стрессоустойчивый», «коммуникабельный», «легко обучаемый», «нацеленный на результат», «динамично развивающаяся компания».`;
+    } else if (style === 'student') {
+      styleInstruction = `ВЫБРАННЫЙ СТИЛЬ: «Для студента / стажировки».
+- Объём текста письма (body): строго 150–220 слов.
+- Акцент: учебные проекты, производственная практика или стажировки, реальная обучаемость с примерами, конкретные освоенные инструменты/навыки и искренняя мотивация развиваться в этой сфере.
+- Честно и конструктивно упомяни, что кандидат готов быстро доизучить / освоить на практике 1–2 недостающих инструмента или навыка из списка пробелов анализа (строго без выдумывания, что они уже есть в опыте!).
+- КАТЕГОРИЧЕСКИ НЕ извиняйся за отсутствие опыта или статус студента/выпускника (никаких фраз вроде «хотя у меня пока нет опыта», «извините за небольшой опыт»).
+- Если компания не указана в вакансии, начни с «Здравствуйте!» без названия компании. В конце — подпись.`;
+    } else {
+      styleInstruction = `ВЫБРАННЫЙ СТИЛЬ: «Кратко для отклика на hh.kz».
+- Объём текста письма (body): строго 60–100 слов и 3–5 коротких ёмких предложений.
+- Содержание: кто кандидат, главное совпадение с ключевыми требованиями вакансии, один самый сильный конкретный факт/проект/результат из резюме, готовность обсудить детали на созвоне/собеседовании и краткая подпись.
+- Без длинных вступлений, воды, пересказа всей биографии и штампов.`;
+    }
+
+    const systemInstruction = buildSystemInstruction(
+      'Ты — карьерный консультант, который пишет живые, честные и убедительные сопроводительные письма (cover letters) для соискателей любых профессий строго по фактам резюме и требованиям вакансии.',
+      { matchVacancyLanguage: true }
+    );
+
+    const prompt = `Составь сопроводительное письмо (cover letter) под вакансию на основе улучшенного резюме и результатов анализа соответствия.
+
+${styleInstruction}
+
+ОБЩИЕ СТРОГИЕ ПРАВИЛА:
+1. Никогда не выдумывай факты, цифры, места работы, проекты, компании или должности, которых нет в резюме.
+2. Название компании и название должности бери ТОЛЬКО из текста вакансии. Если компания в вакансии не указана — пиши приветствие «Здравствуйте!» без упоминания компании.
+3. Язык темы отклика (subject) и самого письма (body) должен совпадать с языком вакансии (по умолчанию — русский). Список ключевых акцентов (keyPoints) пиши на русском языке (короткие понятные фразы).
+4. ${contactsInstruction}
+5. Не включай в письмо лишние личные данные (возраст, семейное положение, фото, паспорт/ИИН).
+6. Верни JSON:
+   - subject: короткая тема отклика (строго не длиннее 80 символов), содержащая название должности и имя кандидата (например: «Отклик на вакансию «Должность» — Имя Фамилия»).
+   - keyPoints: массив из 3–5 коротких фраз — ключевых акцентов, на которых строится это письмо.
+   - body: готовый текст сопроводительного письма с абзацами (через \\n\\n) и подписью.
+
+ВАКАНСИЯ:
+"""
+${vacancyText.slice(0, 3000)}
+"""
+
+УЛУЧШЕННОЕ РЕЗЮМЕ КАНДИДАТА (С УЧЁТОМ ПРАВОК):
+"""
+${(sanitizedStructText || sanitizedFallbackResume).slice(0, 3500)}
+"""
+
+РЕЗУЛЬТАТЫ АНАЛИЗА СООТВЕТСТВИЯ:
+${matchScore !== null ? `Соответствие вакансии: ${matchScore}%` : ''}
+${analysisSummary ? `Вывод анализа: ${analysisSummary}` : ''}
+Совпавшие навыки и факты:
+${matchingSkills.length > 0 ? matchingSkills.map((s) => `- ${s}`).join('\n') : '- Учитывай сильные стороны из резюме'}
+
+Чего не хватает (пробелы из анализа):
+${missingSkills.length > 0 ? missingSkills.map((s) => `- ${s}`).join('\n') : '- Критических пробелов не выявлено'}`;
+
+    const schema = {
+      type: Type.OBJECT,
+      properties: {
+        subject: { type: Type.STRING },
+        keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+        body: { type: Type.STRING },
+      },
+      required: ['subject', 'keyPoints', 'body'],
+    };
+
+    const { data: raw, meta } = await generateStructuredJson<Partial<CoverLetterResult>>(
+      prompt,
+      systemInstruction,
+      schema,
+      'Сопроводительное письмо'
+    );
+
+    const restoredSubjectRaw = restorePiiInString(
+      (raw.subject ?? '').trim() ||
+        `Отклик на вакансию${improvedResume.desiredPosition ? ` «${improvedResume.desiredPosition}»` : ''}${improvedResume.fullName ? ` — ${improvedResume.fullName}` : ''}`,
+      pii
+    ).value;
+
+    const restoredSubject =
+      restoredSubjectRaw.length > 80
+        ? `${restoredSubjectRaw.slice(0, 77).trimEnd()}...`
+        : restoredSubjectRaw;
+
+    const restoredKeyPoints = Array.isArray(raw.keyPoints)
+      ? raw.keyPoints
+          .map((item) => restorePiiInString(typeof item === 'string' ? item.trim() : '', pii).value)
+          .filter(Boolean)
+          .slice(0, 5)
+      : [];
+
+    const bodyCursors = { email: 0, phone: 0, link: 0 };
+    const restoredBody = restorePiiInString(
+      (raw.body ?? '').trim(),
+      pii,
+      bodyCursors
+    ).value.replace(/\n{3,}/g, '\n\n');
+
+    if (!restoredBody) {
+      res.status(502).json({
+        error: 'ИИ не смог сформировать текст письма. Попробуйте повторить запрос.',
+      });
+      return;
+    }
+
+    const result: CoverLetterResult = {
+      style,
+      subject: restoredSubject,
+      keyPoints:
+        restoredKeyPoints.length > 0
+          ? restoredKeyPoints
+          : ['Соответствие ключевым требованиям вакансии', 'Опора на конкретные факты из резюме'],
+      body: restoredBody,
+      _meta: meta,
+    };
+
+    res.json(result);
   } catch (error) {
     const mapped = mapGeminiError(error);
     res.status(mapped.statusCode).json({ error: mapped.message });
@@ -1229,6 +1600,7 @@ const GOOGLE_FEEDBACK_FORM_URL =
 const ALLOWED_FEEDBACK_BLOCKS = new Set([
   'Анализ навыков',
   'Улучшение резюме',
+  'Сопроводительное письмо',
   'План развития',
   'Тренажёр собеседования',
 ]);

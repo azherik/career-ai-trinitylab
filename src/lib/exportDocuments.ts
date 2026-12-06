@@ -1,7 +1,17 @@
+import {
+  AlignmentType,
+  BorderStyle,
+  Document,
+  Packer,
+  Paragraph,
+  TextRun,
+} from 'docx';
 import { jsPDF } from 'jspdf';
 import dejaVuBoldUrl from '../assets/fonts/DejaVuSans-Bold.ttf?url';
 import dejaVuRegularUrl from '../assets/fonts/DejaVuSans.ttf?url';
-import type { ResumeAnalysis } from '../types/career';
+import type { ImprovedResume, ResumeAnalysis } from '../types/career';
+import { formatImprovedResumeAsText, getContactDisplayParts } from './resumeFormat';
+import { generateImprovedResumePdfBlob, type ResumePdfStyleId } from './resumePdf';
 
 interface FontBase64Cache {
   regular: string;
@@ -65,8 +75,7 @@ async function createCyrillicPdf(): Promise<jsPDF> {
   return doc;
 }
 
-function triggerTextDownload(content: string, filename: string) {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -75,6 +84,11 @@ function triggerTextDownload(content: string, filename: string) {
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
+}
+
+function triggerTextDownload(content: string, filename: string) {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  triggerBlobDownload(blob, filename);
 }
 
 function addPageNumbers(doc: jsPDF) {
@@ -93,145 +107,377 @@ function addPageNumbers(doc: jsPDF) {
   }
 }
 
-const KNOWN_SECTION_HEADERS = new Set([
-  'цель',
-  'желаемая должность',
-  'контакты',
-  'контактная информация',
-  'о себе',
-  'резюме',
-  'образование',
-  'опыт работы',
-  'опыт',
-  'проекты',
-  'учебные проекты',
-  'учебные и pet-проекты',
-  'навыки',
-  'ключевые навыки',
-  'профессиональные навыки',
-  'языки',
-  'знание языков',
-  'дополнительно',
-  'дополнительная информация',
-  'достижения',
-  'сертификаты',
-  'лицензии и сертификаты',
-]);
-
-function isLikelyResumeHeading(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed || trimmed.length > 55) return false;
-  if (/^[-•*—]/.test(trimmed)) return false;
-
-  const cleanNoColon = trimmed.replace(/:$/, '').toLowerCase();
-  if (KNOWN_SECTION_HEADERS.has(cleanNoColon)) {
-    return true;
-  }
-
-  if (trimmed.endsWith(':') && trimmed.split(/\s+/).length <= 5) {
-    return true;
-  }
-
-  const lettersOnly = trimmed.replace(/[^А-ЯЁA-Zа-яёa-z]/g, '');
-  if (lettersOnly.length >= 4 && trimmed === trimmed.toUpperCase()) {
-    return true;
-  }
-
-  return false;
+export function downloadImprovedResumeTxt(resume: ImprovedResume) {
+  const text = formatImprovedResumeAsText(resume);
+  triggerTextDownload(text, 'uluchshennoe-rezyume.txt');
 }
 
-export function downloadImprovedResumeTxt(resumeText: string) {
-  triggerTextDownload(resumeText.trim(), 'uluchshennoe-rezyume.txt');
+export function buildCoverLetterTxtFilename(fullName: string): string {
+  const cleaned = fullName
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, '')
+    .replace(/\s+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned ? `Письмо_${cleaned}.txt` : 'Письмо.txt';
 }
 
-export async function downloadImprovedResumePdf(resumeText: string) {
-  const doc = await createCyrillicPdf();
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const pageHeight = doc.internal.pageSize.getHeight();
-  const marginX = 18;
-  const marginTop = 20;
-  const marginBottom = 18;
-  const contentWidth = pageWidth - marginX * 2;
+export function downloadCoverLetterTxt(body: string, fullName: string) {
+  triggerTextDownload(body, buildCoverLetterTxtFilename(fullName));
+}
 
-  // Верхняя акцентная линия
-  doc.setDrawColor(79, 70, 229);
-  doc.setLineWidth(0.9);
-  doc.line(marginX, 13, pageWidth - marginX, 13);
+export async function downloadImprovedResumePdf(
+  resume: ImprovedResume,
+  styleId: ResumePdfStyleId = 'classic'
+) {
+  const { blob, filename } = await generateImprovedResumePdfBlob(resume, styleId);
+  triggerBlobDownload(blob, filename);
+}
 
-  let y = marginTop;
-  const lines = resumeText.replace(/\r\n/g, '\n').split('\n');
+export async function downloadImprovedResumeDocx(resume: ImprovedResume) {
+  const children: Paragraph[] = [];
 
-  const ensureSpace = (neededHeight: number) => {
-    if (y + neededHeight > pageHeight - marginBottom) {
-      doc.addPage();
-      y = marginTop;
-    }
+  const addSectionHeading = (title: string) => {
+    children.push(
+      new Paragraph({
+        spacing: { before: 240, after: 100 },
+        border: {
+          bottom: {
+            color: 'CBD5E1',
+            space: 4,
+            style: BorderStyle.SINGLE,
+            size: 6,
+          },
+        },
+        children: [
+          new TextRun({
+            text: title.toUpperCase(),
+            bold: true,
+            size: 22,
+            color: '3730A3',
+            font: 'Calibri',
+          }),
+        ],
+      })
+    );
   };
 
-  let firstNonEmptyHandled = false;
-
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i];
-    const trimmed = rawLine.trim();
-
-    if (!trimmed) {
-      y += 3;
-      continue;
-    }
-
-    if (!firstNonEmptyHandled) {
-      firstNonEmptyHandled = true;
-      doc.setFont('DejaVuSans', 'bold');
-      doc.setFontSize(16);
-      doc.setTextColor(15, 23, 42);
-      const wrapped = doc.splitTextToSize(trimmed, contentWidth) as string[];
-      ensureSpace(wrapped.length * 7 + 3);
-      doc.text(wrapped, marginX, y);
-      y += wrapped.length * 7 + 2;
-      continue;
-    }
-
-    if (isLikelyResumeHeading(trimmed)) {
-      y += 3;
-      ensureSpace(12);
-      const headingText = trimmed.replace(/:$/, '');
-      doc.setFont('DejaVuSans', 'bold');
-      doc.setFontSize(11.5);
-      doc.setTextColor(55, 48, 163);
-      doc.text(headingText, marginX, y);
-      y += 2;
-      doc.setDrawColor(226, 232, 240);
-      doc.setLineWidth(0.35);
-      doc.line(marginX, y, pageWidth - marginX, y);
-      y += 5;
-      continue;
-    }
-
-    const bulletMatch = trimmed.match(/^([-•*—])\s+(.*)$/);
-    if (bulletMatch) {
-      const bulletBody = bulletMatch[2];
-      doc.setFont('DejaVuSans', 'normal');
-      doc.setFontSize(10);
-      doc.setTextColor(30, 41, 59);
-      const wrapped = doc.splitTextToSize(bulletBody, contentWidth - 5) as string[];
-      ensureSpace(wrapped.length * 4.8 + 1.5);
-      doc.text('•', marginX + 1, y);
-      doc.text(wrapped, marginX + 5, y);
-      y += wrapped.length * 4.8 + 1.2;
-      continue;
-    }
-
-    doc.setFont('DejaVuSans', 'normal');
-    doc.setFontSize(10);
-    doc.setTextColor(30, 41, 59);
-    const wrapped = doc.splitTextToSize(trimmed, contentWidth) as string[];
-    ensureSpace(wrapped.length * 4.8 + 1.5);
-    doc.text(wrapped, marginX, y);
-    y += wrapped.length * 4.8 + 1.2;
+  // Шапка
+  if (resume.fullName.trim()) {
+    children.push(
+      new Paragraph({
+        spacing: { after: 60 },
+        children: [
+          new TextRun({
+            text: resume.fullName.trim(),
+            bold: true,
+            size: 36,
+            color: '0F172A',
+            font: 'Calibri',
+          }),
+        ],
+      })
+    );
   }
 
-  addPageNumbers(doc);
-  doc.save('uluchshennoe-rezyume.pdf');
+  if (resume.desiredPosition.trim()) {
+    children.push(
+      new Paragraph({
+        spacing: { after: 80 },
+        children: [
+          new TextRun({
+            text: resume.desiredPosition.trim(),
+            bold: true,
+            size: 24,
+            color: '4338CA',
+            font: 'Calibri',
+          }),
+        ],
+      })
+    );
+  }
+
+  const contactParts = getContactDisplayParts(resume);
+  if (contactParts.length > 0) {
+    children.push(
+      new Paragraph({
+        spacing: { after: 180 },
+        border: {
+          bottom: {
+            color: 'E2E8F0',
+            space: 6,
+            style: BorderStyle.SINGLE,
+            size: 6,
+          },
+        },
+        children: [
+          new TextRun({
+            text: contactParts.join(' · '),
+            size: 20,
+            color: '475569',
+            font: 'Calibri',
+          }),
+        ],
+      })
+    );
+  }
+
+  // О себе
+  if (resume.summary.trim()) {
+    addSectionHeading('О себе');
+    children.push(
+      new Paragraph({
+        spacing: { after: 120 },
+        children: [
+          new TextRun({
+            text: resume.summary.trim(),
+            size: 21,
+            color: '1E293B',
+            font: 'Calibri',
+          }),
+        ],
+      })
+    );
+  }
+
+  // Навыки
+  const skills = resume.skills
+    .map((g) => ({
+      group: g.group.trim(),
+      items: g.items.map((item) => item.trim()).filter(Boolean),
+    }))
+    .filter((g) => g.items.length > 0);
+
+  if (skills.length > 0) {
+    addSectionHeading('Навыки');
+    for (const group of skills) {
+      const runs: TextRun[] = [];
+      if (group.group) {
+        runs.push(
+          new TextRun({
+            text: `${group.group}: `,
+            bold: true,
+            size: 21,
+            color: '0F172A',
+            font: 'Calibri',
+          })
+        );
+      }
+      runs.push(
+        new TextRun({
+          text: group.items.join(', '),
+          size: 21,
+          color: '1E293B',
+          font: 'Calibri',
+        })
+      );
+      children.push(
+        new Paragraph({
+          bullet: { level: 0 },
+          spacing: { after: 60 },
+          children: runs,
+        })
+      );
+    }
+  }
+
+  // Опыт работы
+  const experience = resume.experience.filter((e) =>
+    Boolean(e.position.trim() || e.company.trim() || e.bullets.some((b) => b.trim()))
+  );
+  if (experience.length > 0) {
+    addSectionHeading('Опыт работы');
+    for (const exp of experience) {
+      const headline = [exp.position.trim(), exp.company.trim()].filter(Boolean).join(' — ');
+      if (headline) {
+        children.push(
+          new Paragraph({
+            spacing: { before: 80, after: 40 },
+            children: [
+              new TextRun({
+                text: headline,
+                bold: true,
+                size: 22,
+                color: '0F172A',
+                font: 'Calibri',
+              }),
+            ],
+          })
+        );
+      }
+      const meta = [exp.location.trim(), exp.period.trim()].filter(Boolean).join(' · ');
+      if (meta) {
+        children.push(
+          new Paragraph({
+            spacing: { after: 60 },
+            children: [
+              new TextRun({
+                text: meta,
+                size: 19,
+                color: '64748B',
+                font: 'Calibri',
+              }),
+            ],
+          })
+        );
+      }
+      for (const bullet of exp.bullets) {
+        if (bullet.trim()) {
+          children.push(
+            new Paragraph({
+              bullet: { level: 0 },
+              spacing: { after: 50 },
+              children: [
+                new TextRun({
+                  text: bullet.trim(),
+                  size: 21,
+                  color: '1E293B',
+                  font: 'Calibri',
+                }),
+              ],
+            })
+          );
+        }
+      }
+    }
+  }
+
+  // Образование
+  const education = resume.education.filter((ed) =>
+    Boolean(ed.institution.trim() || ed.degree.trim() || ed.details.trim())
+  );
+  if (education.length > 0) {
+    addSectionHeading('Образование');
+    for (const ed of education) {
+      const title = [ed.institution.trim(), ed.degree.trim()].filter(Boolean).join(' — ');
+      if (title) {
+        children.push(
+          new Paragraph({
+            spacing: { before: 80, after: 30 },
+            children: [
+              new TextRun({
+                text: title,
+                bold: true,
+                size: 21,
+                color: '0F172A',
+                font: 'Calibri',
+              }),
+            ],
+          })
+        );
+      }
+      if (ed.years.trim()) {
+        children.push(
+          new Paragraph({
+            spacing: { after: 30 },
+            children: [
+              new TextRun({
+                text: ed.years.trim(),
+                size: 19,
+                color: '64748B',
+                font: 'Calibri',
+              }),
+            ],
+          })
+        );
+      }
+      if (ed.details.trim()) {
+        children.push(
+          new Paragraph({
+            spacing: { after: 80 },
+            children: [
+              new TextRun({
+                text: ed.details.trim(),
+                size: 20,
+                color: '334155',
+                font: 'Calibri',
+              }),
+            ],
+          })
+        );
+      }
+    }
+  }
+
+  // Языки
+  const languages = resume.languages.filter((l) => Boolean(l.language.trim()));
+  if (languages.length > 0) {
+    addSectionHeading('Языки');
+    for (const lang of languages) {
+      const text = lang.level.trim()
+        ? `${lang.language.trim()} — ${lang.level.trim()}`
+        : lang.language.trim();
+      children.push(
+        new Paragraph({
+          bullet: { level: 0 },
+          spacing: { after: 50 },
+          children: [
+            new TextRun({
+              text,
+              size: 21,
+              color: '1E293B',
+              font: 'Calibri',
+            }),
+          ],
+        })
+      );
+    }
+  }
+
+  // Дополнительно
+  const additional = resume.additional.map((a) => a.trim()).filter(Boolean);
+  if (additional.length > 0) {
+    addSectionHeading('Дополнительно');
+    for (const item of additional) {
+      children.push(
+        new Paragraph({
+          bullet: { level: 0 },
+          spacing: { after: 50 },
+          children: [
+            new TextRun({
+              text: item,
+              size: 21,
+              color: '1E293B',
+              font: 'Calibri',
+            }),
+          ],
+        })
+      );
+    }
+  }
+
+  if (children.length === 0) {
+    children.push(
+      new Paragraph({
+        alignment: AlignmentType.LEFT,
+        children: [new TextRun({ text: 'Резюме', font: 'Calibri', size: 22 })],
+      })
+    );
+  }
+
+  const doc = new Document({
+    sections: [
+      {
+        properties: {
+          page: {
+            size: {
+              width: 11906,
+              height: 16838,
+            },
+            margin: {
+              top: 1134,
+              right: 1020,
+              bottom: 1134,
+              left: 1020,
+            },
+          },
+        },
+        children,
+      },
+    ],
+  });
+
+  const blob = await Packer.toBlob(doc);
+  triggerBlobDownload(blob, 'uluchshennoe-rezyume.docx');
 }
 
 export function downloadAnalysisReportTxt(analysis: ResumeAnalysis) {
@@ -283,10 +529,11 @@ export function downloadAnalysisReportTxt(analysis: ResumeAnalysis) {
     lines.push('');
   });
 
-  if (analysis.improvedResumeText) {
-    lines.push('5. УЛУЧШЕННЫЙ ТЕКСТ РЕЗЮМЕ');
-    lines.push('--------------------------');
-    lines.push(analysis.improvedResumeText);
+  const formattedResume = formatImprovedResumeAsText(analysis.improvedResume);
+  if (formattedResume) {
+    lines.push('5. УЛУЧШЕННОЕ РЕЗЮМЕ');
+    lines.push('--------------------');
+    lines.push(formattedResume);
   }
 
   triggerTextDownload(lines.join('\n'), 'otchet-analiza-careerai.txt');
@@ -324,7 +571,12 @@ export async function downloadAnalysisReportPdf(analysis: ResumeAnalysis) {
     y += 5;
   };
 
-  const drawParagraph = (text: string, fontSize = 10, color: [number, number, number] = [30, 41, 59], bold = false) => {
+  const drawParagraph = (
+    text: string,
+    fontSize = 10,
+    color: [number, number, number] = [30, 41, 59],
+    bold = false
+  ) => {
     doc.setFont('DejaVuSans', bold ? 'bold' : 'normal');
     doc.setFontSize(fontSize);
     doc.setTextColor(color[0], color[1], color[2]);

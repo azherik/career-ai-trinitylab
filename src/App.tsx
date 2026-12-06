@@ -7,7 +7,12 @@ import { StepTwoResults } from './components/StepTwoResults';
 import { FEEDBACK_FORM_URL } from './lib/config';
 import { getTestMode, setTestMode } from './lib/feedbackStorage';
 import { analyzeResumeAndVacancy, GeminiApiError } from './lib/gemini';
-import type { AiRequestMeta, ResumeAnalysis } from './types/career';
+import {
+  redactResumePiiWithMap,
+  restoreAndCleanAnalysis,
+  type CapturedPii,
+} from './lib/privacy';
+import type { AiRequestMeta, ImprovedResume, ResumeAnalysis } from './types/career';
 
 export default function App() {
   const [resumeText, setResumeText] = useState('');
@@ -20,6 +25,8 @@ export default function App() {
 
   const [isTestMode, setIsTestMode] = useState<boolean>(() => getTestMode());
   const [aiMetrics, setAiMetrics] = useState<AiRequestMeta[]>([]);
+  // Оригинальные контакты хранятся только в памяти React-сессии (не в localStorage)
+  const [, setSessionPii] = useState<CapturedPii | null>(null);
 
   const handleToggleTestMode = (enabled: boolean) => {
     setIsTestMode(enabled);
@@ -30,17 +37,57 @@ export default function App() {
     setAiMetrics((prev) => [...prev, meta]);
   };
 
+  const handleClearAll = () => {
+    setResumeText('');
+    setVacancyText('');
+    setAnalysis(null);
+    setAnalysisError(null);
+    setAiMetrics([]);
+    setSessionPii(null);
+  };
+
+  const handleApplyDemo = (resume: string, vacancy: string) => {
+    setResumeText(resume);
+    setVacancyText(vacancy);
+    setAnalysis(null);
+    setAnalysisError(null);
+    setAiMetrics([]);
+    setSessionPii(null);
+  };
+
+  const handleUpdateImprovedResume = (updated: ImprovedResume) => {
+    setAnalysis((prev) => {
+      if (!prev) return prev;
+      const hasAddedContact = Boolean(
+        updated.contacts.email.trim() ||
+          updated.contacts.phone.trim() ||
+          updated.contacts.links.some((l) => l.trim())
+      );
+      return {
+        ...prev,
+        improvedResume: updated,
+        hasUnresolvedContactPlaceholders: hasAddedContact
+          ? false
+          : prev.hasUnresolvedContactPlaceholders,
+      };
+    });
+  };
+
   const handleAnalyze = async () => {
     if (isAnalyzing || !resumeText.trim() || !vacancyText.trim()) return;
 
     setAnalysisError(null);
     setIsAnalyzing(true);
 
+    const { pii } = redactResumePiiWithMap(resumeText.trim());
+    setSessionPii(pii);
+
     try {
       const result = await analyzeResumeAndVacancy(resumeText.trim(), vacancyText.trim());
-      setAnalysis(result);
+      const safeResult = restoreAndCleanAnalysis(result, pii);
+      setAnalysis(safeResult);
       setAnalysisRunId((prev) => prev + 1);
-      setAiMetrics(result._meta ? [result._meta] : []);
+      setAiMetrics(safeResult._meta ? [safeResult._meta] : []);
 
       requestAnimationFrame(() => {
         const el = document.getElementById('step-2');
@@ -88,6 +135,9 @@ export default function App() {
             onAnalyze={handleAnalyze}
             isAnalyzing={isAnalyzing}
             analysisError={analysisError}
+            hasAnalysis={Boolean(analysis)}
+            onClearAll={handleClearAll}
+            onApplyDemo={handleApplyDemo}
             onAiMeta={handleRecordAiMeta}
           />
 
@@ -101,6 +151,7 @@ export default function App() {
                 isTestMode={isTestMode}
                 aiMetrics={aiMetrics}
                 onAiMeta={handleRecordAiMeta}
+                onUpdateImprovedResume={handleUpdateImprovedResume}
               />
               <StepThreeInterview
                 key={`interview-${analysisRunId}`}
