@@ -27,11 +27,11 @@
 | --- | --- |
 | Интерфейс | React 19, TypeScript, Vite, Tailwind CSS v4, Lucide React |
 | Чтение файлов в браузере | `pdfjs-dist` (PDF), `mammoth` (DOCX), `FileReader` (TXT) |
-| Сервер и проксирование ИИ | Node.js, Express (`server.ts`), `@google/genai` |
+| Сервер и проксирование ИИ | Node.js, Express (`server/app.ts`, `server.ts`), `@google/genai` |
 | Экспорт документов | `pdfmake` (резюме PDF с Roboto), `docx` (DOCX), `jspdf` (отчёт PDF), Blob (TXT) |
-| Развёртывание демо | Внешний хостинг (демо на Vercel); локально и в Node-сборке работает через `server.ts` |
+| Развёртывание | Vercel (статика `dist/` + serverless-функция `api/index.mjs` по `vercel.json`) или Node.js |
 
-Серверные маршруты в `server.ts`: `POST /api/analyze` (анализ резюме и вакансии), `POST /api/cover-letter` (сопроводительное письмо), `POST /api/development-plan` (план на 4 недели), `POST /api/interview/questions` (5 вопросов), `POST /api/interview/evaluate` (оценка ответа по STAR), `POST /api/interview/summary` (итог интервью), `POST /api/vacancy/from-images` (OCR вакансии с фото), `POST /api/vacancy/from-url` (извлечение вакансии по URL), `POST /api/feedback` (валидация и пересылка оценки блока).
+Серверные маршруты в `server/app.ts`: `POST /api/analyze` (анализ резюме и вакансии), `POST /api/cover-letter` (сопроводительное письмо), `POST /api/development-plan` (план на 4 недели), `POST /api/interview/questions` (5 вопросов), `POST /api/interview/evaluate` (оценка ответа по STAR), `POST /api/interview/summary` (итог интервью), `POST /api/vacancy/from-images` (OCR вакансии с фото), `POST /api/vacancy/from-url` (извлечение вакансии по URL), `POST /api/feedback` (валидация и пересылка оценки блока).
 
 **Приватность:** перед отправкой в Gemini модулем `src/lib/privacy.ts` email, телефоны и ссылки маскируются в `[EMAIL]`, `[ТЕЛЕФОН]`, `[ССЫЛКА]` и подставляются обратно уже в ответе. Тексты резюме, вакансий и изображения не сохраняются ни на сервере, ни в `localStorage`. Ключ ИИ хранится только на сервере в переменной окружения.
 
@@ -40,7 +40,10 @@
 ```text
 .
 ├── index.html                  # HTML-точка входа и заголовок вкладки
-├── server.ts                   # Express-сервер, маршруты /api/*, вызовы Gemini и маскирование контактов
+├── server.ts                   # Локальный/Node-сервер (Express + Vite/статика)
+├── server/app.ts               # Единый Express-обработчик всех маршрутов /api/* и вызовов Gemini
+├── api/index.mjs               # Точка входа Vercel Serverless Function для /api/*
+├── vercel.json                 # Перенаправление /api/* в функцию и лимит времени 60 сек
 ├── vite.config.ts              # Сборка Vite и копирование ресурсов pdfjs-dist
 ├── .env.example                # Шаблон переменных окружения без секретов
 └── src/
@@ -96,7 +99,7 @@ npm run build
 npm start
 ```
 
-Для публикации на Vercel подключите репозиторий, добавьте `GEMINI_API_KEY` в Environment Variables в настройках проекта и нажмите **Deploy**. В этом репозитории маршруты `/api/*` обслуживаются сервером `server.ts` (`npm run dev` / `npm start`), поэтому при статическом просмотре (`vite preview`) без серверного рантайма запросы к ИИ и форме отзывов работать не будут.
+Для публикации на Vercel подключите репозиторий, добавьте `GEMINI_API_KEY` в Environment Variables в настройках проекта и нажмите **Deploy**. Маршруты `/api/*` автоматически перенаправляются через `vercel.json` в serverless-функцию `api/index.mjs` (сборка `npm run build` собирает и клиент `dist/`, и серверный бандл `api/_app.mjs`). При локальной проверке без `server.ts` (`vite preview`) запросы `/api/*` не обрабатываются — используйте `npm run dev` или `vercel dev`.
 
 ## Тестирование
 
